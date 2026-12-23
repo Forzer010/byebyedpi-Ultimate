@@ -74,6 +74,39 @@ class MainActivity : ComponentActivity() {
     private val scanMessage = mutableStateOf("")
     private val selectedState = mutableStateOf("auto")
 
+    // Сигналы службы нужны, чтобы не переключать профили наугад по таймеру.
+    private val serviceSignalLock = java.lang.Object()
+    @Volatile private var lastServiceSignal: String? = null
+
+    private fun signalServiceState(action: String) {
+        synchronized(serviceSignalLock) {
+            lastServiceSignal = action
+            serviceSignalLock.notifyAll()
+        }
+    }
+
+    private fun resetServiceSignal() {
+        synchronized(serviceSignalLock) { lastServiceSignal = null }
+    }
+
+    private fun awaitServiceState(timeoutMs: Long, vararg expected: String): String {
+        val deadline = System.currentTimeMillis() + timeoutMs
+        synchronized(serviceSignalLock) {
+            while (true) {
+                val signal = lastServiceSignal
+                if (signal == FAILED_BROADCAST) {
+                    throw IllegalStateException("VPN-служба сообщила об ошибке")
+                }
+                if (signal != null && expected.contains(signal)) return signal
+                val remaining = deadline - System.currentTimeMillis()
+                if (remaining <= 0L) {
+                    throw IllegalStateException("VPN-служба не подтвердила запуск или остановку")
+                }
+                serviceSignalLock.wait(remaining)
+            }
+        }
+    }
+
     private val vpnPermission = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
     ) { result ->
@@ -93,8 +126,18 @@ class MainActivity : ComponentActivity() {
     private val statusReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
             when (intent?.action) {
-                STARTED_BROADCAST -> runningState.value = true
-                STOPPED_BROADCAST, FAILED_BROADCAST -> runningState.value = false
+                STARTED_BROADCAST -> {
+                    runningState.value = true
+                    signalServiceState(STARTED_BROADCAST)
+                }
+                STOPPED_BROADCAST -> {
+                    runningState.value = false
+                    signalServiceState(STOPPED_BROADCAST)
+                }
+                FAILED_BROADCAST -> {
+                    runningState.value = false
+                    signalServiceState(FAILED_BROADCAST)
+                }
             }
         }
     }
@@ -206,46 +249,84 @@ class MainActivity : ComponentActivity() {
         if (scanningState.value) return
         scanningState.value = true
         scanMessage.value = "Подготовка тестирования…"
+
         Thread {
             val results = mutableListOf<Triple<Strategy, Boolean, Long>>()
-            for ((index, strategy) in strategies.withIndex()) {
-                mainHandler.post { scanMessage.value = "Проверка ${index + 1}/${strategies.size}: ${strategy.name}" }
-                saveCommand(strategy.args, strategy.id)
-                runCatching { stopVpnService() }
-                Thread.sleep(1300)
-                runCatching { startVpnService() }
-                Thread.sleep(3200)
-                val result = testYoutubeEndpoint()
-                results.add(Triple(strategy, result.first, result.second))
-            }
+            var failureMessage: String? = null
+            var best = strategies.first()
 
-            val successful = results.filter { it.second }
-            val best = if (successful.isNotEmpty()) {
-                successful.minByOrNull { it.third }!!.first
-            } else {
-                strategies.first()
-            }
-            mainHandler.post {
-                selectedState.value = best.id
-                pendingArgs = best.args
-                saveCommand(best.args, best.id)
-                scanMessage.value = if (successful.isNotEmpty()) {
-                    val latency = results.first { it.first.id == best.id }.third
-                    "Лучший профиль: ${best.name} · ответ YouTube ${latency} мс"
-                } else {
-                    "Не удалось подтвердить доступность YouTube. Выбран профиль «Автоматический»."
+            try {
+                // Если соединение уже включено, ждём подтверждения его остановки.
+                if (runningState.value) {
+                    mainHandler.post { scanMessage.value = "Остановка текущего профиля…" }
+                    resetServiceSignal()
+                    stopVpnService()
+                    awaitServiceState(10_000L, STOPPED_BROADCAST)
                 }
-                scanningState.value = false
-                Toast.makeText(
-                    this,
-                    if (successful.isNotEmpty()) "Лучшая проверенная стратегия выбрана" else "Успешная стратегия не найдена",
-                    Toast.LENGTH_LONG
-                ).show()
+
+                for ((index, strategy) in strategies.withIndex()) {
+                    mainHandler.post {
+                        scanMessage.value = "Проверка ${index + 1}/${strategies.size}: ${strategy.name}"
+                    }
+
+                    saveCommand(strategy.args, strategy.id)
+                    resetServiceSignal()
+                    startVpnService()
+                    awaitServiceState(15_000L, STARTED_BROADCAST)
+
+                    val result = testYoutubeEndpoint()
+                    results.add(Triple(strategy, result.first, result.second))
+
+                    resetServiceSignal()
+                    stopVpnService()
+                    awaitServiceState(10_000L, STOPPED_BROADCAST)
+                }
+
+                val successful = results.filter { it.second }
+                if (successful.isNotEmpty()) {
+                    best = successful.minByOrNull { it.third }!!.first
+                } else {
+                    failureMessage = "YouTube не ответил ни на одном профиле."
+                }
+            } catch (e: Exception) {
+                failureMessage = e.message ?: "Не удалось проверить стратегии."
+            } finally {
+                // Включаем лучший профиль после завершения проверки.
+                try {
+                    saveCommand(best.args, best.id)
+                    if (runningState.value) {
+                        resetServiceSignal()
+                        stopVpnService()
+                        awaitServiceState(10_000L, STOPPED_BROADCAST)
+                    }
+                    resetServiceSignal()
+                    startVpnService()
+                    awaitServiceState(15_000L, STARTED_BROADCAST)
+                } catch (e: Exception) {
+                    val reason = e.message ?: "Не удалось запустить выбранный профиль."
+                    failureMessage = listOfNotNull(failureMessage, reason).joinToString(" ")
+                }
+
+                val finalMessage = failureMessage
+                mainHandler.post {
+                    selectedState.value = best.id
+                    pendingArgs = best.args
+                    saveCommand(best.args, best.id)
+                    val bestResult = results.firstOrNull { it.first.id == best.id && it.second }
+                    scanMessage.value = if (bestResult != null) {
+                        "Лучший профиль: ${best.name} · ответ YouTube ${bestResult.third} мс"
+                    } else {
+                        finalMessage ?: "Проверка завершена. Выбран автоматический профиль."
+                    }
+                    scanningState.value = false
+                    Toast.makeText(
+                        this,
+                        if (bestResult != null) "Лучшая проверенная стратегия выбрана"
+                        else "Не удалось найти успешную стратегию",
+                        Toast.LENGTH_LONG
+                    ).show()
+                }
             }
-            // Оставляем VPN включённым с выбранными параметрами.
-            runCatching { stopVpnService() }
-            Thread.sleep(1000)
-            runCatching { startVpnService() }
         }.start()
     }
 
@@ -392,54 +473,4 @@ private fun StrategyScreen(
                     Modifier.fillMaxWidth().padding(vertical = 4.dp).clickable {
                         onSelect(item.id)
                         customArgs = item.args
-                    },
-                    colors = CardDefaults.cardColors(
-                        containerColor = if (active) Color(0xFF183B5A) else Panel
-                    ),
-                    shape = RoundedCornerShape(13.dp)
-                ) {
-                    Column(Modifier.padding(12.dp)) {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Text(item.name, color = Color.White, fontWeight = FontWeight.SemiBold,
-                                modifier = Modifier.weight(1f))
-                            Text(if (active) "●" else "○", color = Cyan)
-                        }
-                        Text(item.description, color = Muted, fontSize = 11.sp)
-                        Spacer(Modifier.height(5.dp))
-                        Text(item.args, color = Cyan, fontSize = 11.sp)
-                    }
-                }
-            }
-            Spacer(Modifier.height(10.dp))
-            Text("СВОИ ПАРАМЕТРЫ", color = Muted, fontSize = 11.sp, fontWeight = FontWeight.Bold)
-            Spacer(Modifier.height(5.dp))
-            OutlinedTextField(
-                value = customArgs,
-                onValueChange = { customArgs = it },
-                modifier = Modifier.fillMaxWidth(),
-                enabled = !scanning,
-                label = { Text("Аргументы ByeDPI") },
-                placeholder = { Text("--disorder 1") },
-                textStyle = LocalTextStyle.current.copy(color = Cyan, fontSize = 13.sp),
-                colors = OutlinedTextFieldDefaults.colors(
-                    focusedBorderColor = Cyan, unfocusedBorderColor = Color(0xFF42516A),
-                    focusedLabelColor = Cyan, unfocusedLabelColor = Muted,
-                    cursorColor = Cyan
-                ),
-                shape = RoundedCornerShape(12.dp),
-                minLines = 2
-            )
-            Text("Проверка измеряет ответ YouTube generate_204 и задержку. Это не замер скорости самого видеопотока.",
-                color = Muted, fontSize = 10.sp)
-        }
-        Button(
-            onClick = { onApply(selected.id, customArgs.trim()) },
-            enabled = !scanning && customArgs.isNotBlank(),
-            modifier = Modifier.fillMaxWidth().height(50.dp),
-            colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF123B61)),
-            shape = RoundedCornerShape(14.dp)
-        ) {
-            Text("СОХРАНИТЬ И ПРИМЕНИТЬ", color = Color.White, fontWeight = FontWeight.Bold)
-        }
-    }
-}
+ 
